@@ -1,8 +1,17 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
+
+// Prefer IPv4 and allow generous Happy Eyeballs timeout on cloud hosts (e.g. Render)
+// to prevent Node 20+/24 AggregateError [ETIMEDOUT] when IPv6 egress is blackholed.
+dns.setDefaultResultOrder('ipv4first');
+if (typeof net.setDefaultAutoSelectFamilyAttemptTimeout === 'function') {
+  net.setDefaultAutoSelectFamilyAttemptTimeout(5000);
+}
 import { zipSync } from 'fflate';
 import { createServer as createViteServer } from 'vite';
 import {
@@ -66,7 +75,7 @@ import type {
 
 dotenv.config();
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const ENCRYPTION_KEY =
   process.env.ENCRYPTION_KEY && process.env.ENCRYPTION_KEY.trim().length >= 16
     ? process.env.ENCRYPTION_KEY.trim()
@@ -480,6 +489,7 @@ const longPoller = new TelegramLongPoller();
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '25mb' }));
 
   app.get('/api/health', (_req, res) => {
@@ -1648,25 +1658,69 @@ async function startServer() {
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api/')) {
+        res.status(404).json({ error: 'Not found' });
+        return;
+      }
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  let shuttingDown = false;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearRetryTimer = () => {
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const startEnvPollerWithRetry = (envToken: string, attempt = 1) => {
+    if (shuttingDown || longPoller.getStatus().running) return;
+    longPoller
+      .start(envToken, process.env.ALLOWED_TELEGRAM_USER_IDS || '')
+      .then((status) => {
+        clearRetryTimer();
+        console.log(`Telegram long polling active for @${status.botUsername}`);
+      })
+      .catch((err) => {
+        if (shuttingDown) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        const delayMs = Math.min(30000, 3000 * attempt);
+        console.error(
+          `Failed to auto-start Telegram long polling (attempt ${attempt}): ${msg}. Retrying in ${Math.round(
+            delayMs / 1000
+          )}s...`
+        );
+        clearRetryTimer();
+        retryTimer = setTimeout(() => startEnvPollerWithRetry(envToken, attempt + 1), delayMs);
+      });
+  };
+
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`OctoPilot Console running on http://0.0.0.0:${PORT}`);
     const envToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
     if (envToken) {
-      longPoller
-        .start(envToken, process.env.ALLOWED_TELEGRAM_USER_IDS || '')
-        .then((status) => {
-          console.log(`Telegram long polling active for @${status.botUsername}`);
-        })
-        .catch((err) => {
-          console.error('Failed to auto-start Telegram long polling:', err);
-        });
+      startEnvPollerWithRetry(envToken, 1);
     }
   });
+
+  const handleShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    clearRetryTimer();
+    console.log(`Received ${signal}, shutting down OctoPilot cleanly...`);
+    longPoller.stop();
+    httpServer.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 3000).unref();
+  };
+
+  process.on('SIGTERM', () => handleShutdown('SIGTERM'));
+  process.on('SIGINT', () => handleShutdown('SIGINT'));
 }
 
 startServer();
