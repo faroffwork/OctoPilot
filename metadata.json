@@ -1,0 +1,6 @@
+{
+  "name": "OctoPilot — GitHub Telegram Bot",
+  "description": "Personal GitHub account manager Telegram bot deployable on Cloudflare Workers, with multi-account token management, workflow dispatch, Codespaces, and ZIP-to-repo publishing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
